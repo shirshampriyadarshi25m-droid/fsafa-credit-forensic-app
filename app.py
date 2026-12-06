@@ -22,6 +22,39 @@ DEFAULT_TICKERS = {
     "Reliance Industries Ltd (RELIANCE.NS)": "RELIANCE.NS"
 }
 
+# --- SMART COMPANY NAME TO NSE/BSE TICKER RESOLVER ---
+@st.cache_data(ttl=86400, show_spinner=False)
+def resolve_nse_bse_ticker(user_query):
+    clean_q = user_query.strip()
+    if not clean_q:
+        return None, None
+        
+    upper_q = clean_q.upper()
+    # 1. If user already typed an explicit .NS or .BO ticker
+    if upper_q.endswith(".NS") or upper_q.endswith(".BO"):
+        return upper_q, upper_q
+
+    # 2. Search Yahoo Finance by company name or partial symbol
+    try:
+        search_res = yf.Search(clean_q, max_results=10)
+        quotes = getattr(search_res, "quotes", []) or []
+        
+        # Prioritize NSE (.NS) listings first, then BSE (.BO)
+        nse_matches = [q for q in quotes if str(q.get("symbol", "")).endswith(".NS")]
+        bse_matches = [q for q in quotes if str(q.get("symbol", "")).endswith(".BO")]
+        
+        best = nse_matches[0] if nse_matches else (bse_matches[0] if bse_matches else None)
+        if best:
+            sym = best["symbol"]
+            name = best.get("shortname") or best.get("longname") or sym
+            return sym, f"{name} ({sym})"
+    except Exception:
+        pass
+
+    # 3. Fallback: try appending .NS directly
+    fallback_sym = f"{upper_q}.NS"
+    return fallback_sym, fallback_sym
+
 # --- HELPER TO EXTRACT LINE ITEMS SAFELY ---
 def get_item(df, possible_names, col):
     if df is None or df.empty or col not in df.columns:
@@ -51,15 +84,12 @@ def fetch_nse_bse_financials(ticker_dict):
             mkt_cap = info.get("marketCap", np.nan)
             company_name = info.get("shortName", label)
             
-            # Extract up to 4 most recent fiscal years
             cols = list(inc.columns)[:4]
             for col in cols:
                 year = col.year
-                # Match closest balance sheet & cashflow date
                 bs_col = min(bs.columns, key=lambda d: abs((d - col).days)) if not bs.empty else col
                 cf_col = min(cf.columns, key=lambda d: abs((d - col).days)) if not cf.empty else col
                 
-                # Convert raw INR values to INR Crores (1 Crore = 10,000,000)
                 CR = 1e7
                 rev = get_item(inc, ["Total Revenue", "Operating Revenue"], col) / CR
                 ebitda = get_item(inc, ["EBITDA", "Normalized EBITDA"], col) / CR
@@ -78,7 +108,6 @@ def fetch_nse_bse_financials(ticker_dict):
                 receivables = get_item(bs, ["Accounts Receivable", "Receivables"], bs_col) / CR
                 inventory = get_item(bs, ["Inventory"], bs_col) / CR
                 
-                # Fallbacks for missing line items
                 if pd.isna(ebitda) and pd.notna(ebit):
                     ebitda = ebit * 1.15
                 if pd.isna(int_exp) or int_exp == 0:
@@ -168,29 +197,44 @@ with st.sidebar:
     st.markdown("**Decision Objective:** Evaluate creditworthiness, detect earnings manipulation, and set loan covenants using live NSE/BSE filings.")
     st.markdown("---")
     
-    # Allow adding any custom NSE (.NS) or BSE (.BO) ticker
-    custom_ticker = st.text_input("Add Custom NSE/BSE Ticker", placeholder="e.g., TATAMOTORS.NS or 500325.BO").strip().upper()
+    # Smart search by company name OR ticker symbol
+    search_input = st.text_input(
+        "Search Company Name or NSE/BSE Ticker",
+        placeholder="e.g., Infosys, Tata Motors, or INFY.NS"
+    )
     active_tickers = DEFAULT_TICKERS.copy()
-    if custom_ticker:
-        if not (custom_ticker.endswith(".NS") or custom_ticker.endswith(".BO")):
-            custom_ticker += ".NS"
-        active_tickers[custom_ticker] = custom_ticker
+    matched_symbol = None
+    
+    if search_input.strip():
+        resolved_sym, resolved_label = resolve_nse_bse_ticker(search_input)
+        if resolved_sym:
+            active_tickers[resolved_label] = resolved_sym
+            matched_symbol = resolved_sym
+            st.caption(f"Matched NSE/BSE Ticker: **{resolved_sym}**")
         
     with st.spinner("Fetching live NSE/BSE financial statements..."):
         raw_df = fetch_nse_bse_financials(active_tickers)
         
     if raw_df.empty:
-        st.error("Unable to fetch live Yahoo Finance data right now. Please try refreshing or uploading a CSV.")
+        st.error("Unable to fetch live Yahoo Finance data right now. Please try refreshing.")
         st.stop()
         
     df = compute_metrics(raw_df)
+    company_options = list(df["Company"].unique())
     
-    selected_company = st.selectbox("Select Listed Borrower (NSE/BSE)", df["Company"].unique())
+    # Automatically select the newly searched company in the dropdown if found
+    default_idx = 0
+    if matched_symbol:
+        for i, c in enumerate(company_options):
+            if matched_symbol in c:
+                default_idx = i
+                break
+                
+    selected_company = st.selectbox("Select Listed Borrower (NSE/BSE)", company_options, index=default_idx)
     comp_years = sorted(df[df["Company"] == selected_company]["Year"].unique(), reverse=True)
     selected_year = st.selectbox("Select Fiscal Year (FY)", comp_years)
     
     st.markdown("---")
-    # Download button for Assignment Verification File!
     csv_data = df.to_csv(index=False).encode("utf-8")
     st.download_button(
         label="📥 Download Verified Dataset (CSV)",
